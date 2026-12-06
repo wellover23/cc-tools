@@ -119,7 +119,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("-r", "--root", type=Path, default=Path.cwd(),
-                    help="保存先のルート (既定: カレントディレクトリ)")
+                    help="保存先のルート（既定: カレントディレクトリ）")
     ap.add_argument("-t", "--template", type=Path,
                     help="新しい問題ディレクトリに main.<拡張子> としてコピーする雛形")
     a = ap.parse_args()
@@ -127,7 +127,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     template = a.template.expanduser().resolve() if a.template else None
     if template and not template.is_file():
-        sys.exit(f"template not found: {template}")
+        sys.exit(f"雛形ファイルがありません: {template}")
 
     HTTPServer.request_queue_size = 64  # コンテスト一括取得で同時に届くため
     try:
