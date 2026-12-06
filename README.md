@@ -52,7 +52,7 @@ Competitive Companion 側の設定は要りません。`cc-listen` は、拡張�
 # 1. 受信サーバを立てておく（ターミナルを 1 つ占有する）
 cd ~/atcoder && cc-listen -t ~/template.cpp
 
-# 2. ブラウザで問題（またはコンテストのトップ）を開き、Competitive Companion のボタンを押す
+# 2. ブラウザで問題（またはコンテストの「問題」タブ）を開き、Competitive Companion のボタンを押す
 #    → ✔ abc300/a/  A - N-choice question  TL 2000ms  samples 3  +main.cpp
 
 # 3. 別のターミナルで解いて判定する
@@ -74,16 +74,42 @@ cc-stress
 cc-listen [-r ROOT] [-t TEMPLATE] [-p PORT]
 ```
 
+### 使い方
+
+1. **ターミナルで起動して、そのままにしておく。** 問題を受け取るたびに、このターミナルに結果が表示されます。
+
+   ```bash
+   cd ~/atcoder && cc-listen
+   ```
+
+   ```
+   listening on localhost:10045 → /home/you/atcoder  (Ctrl-C で終了)
+   ```
+
+2. **1 問だけ取る**：ブラウザで問題ページ（`…/contests/abc300/tasks/abc300_a`）を開き、Competitive Companion のアイコンを **左クリック** する。
+
+   ```
+   ✔ abc300/a/  A - N-choice question  TL 2000ms  samples 3  +main.cpp
+   ```
+
+   左から、保存先・問題名・制限時間・サンプルの数です。`+main.cpp` は、`-t` の雛形をコピーしたときだけ付きます。
+
+3. **全問まとめて取る**：コンテストの「問題」タブ（URL が `…/contests/abc300/tasks` で終わる一覧ページ）でアイコンを押す。1 問ずつ届き、末尾に `(batch of 7)` のように全体の問題数が出ます。その数だけ `✔` が並んだら完了です。
+
+4. **止める**：Ctrl-C。`✔` が表示された時点で保存は終わっているので、止めてもファイルは消えません。次に問題を取るときに、もう一度起動します。
+
+ボタンを押しても `cc-listen` が動いていなければ、何も起きません（エラーも出ません）。
+
+### オプションと保存先
+
 | オプション | 意味 | 既定 |
 |---|---|---|
 | `-r ROOT` | 保存先のルート | カレントディレクトリ |
 | `-t FILE` | 新しい問題ディレクトリに `main.<拡張子>` としてコピーする雛形 | なし |
 | `-p PORT` | 待ち受けるポート | 10045 |
 
-- コンテストのページでボタンを押せば、全問まとめて受け取ります。
 - 同じ問題をもう一度送ると、**サンプル（`sample-*`）だけ** を上書きします。自分で足したケースや書きかけの `main.cpp` は消しません。
 - `localhost` でのみ待ち受け、保存先のルートの外には書き込みません。
-- 止めるときは Ctrl-C。
 
 保存先のディレクトリ：
 
@@ -275,7 +301,9 @@ abc300/a/
 | 症状 | 対処 |
 |---|---|
 | `port 10045 を開けません` | 別の `cc-listen` が動いていないか確認する。または `-p` で変え、Competitive Companion の設定「Custom ports」にも同じ番号を足す |
-| ボタンを押しても何も出ない | `cc-listen` が動いているか確認する |
+| ボタンを押しても何も出ない | `cc-listen` が動いているか確認する。別のターミナルで動いている `cc-listen` が受け取っていることもある（`ss -ltnp \| grep 10045` で確認できる） |
+| ブラウザに `Something went wrong while running Competitive Companion's AtCoderContestParser` | 問題ページをコンテスト用の処理で読もうとしている。アイコンの右クリックメニューの「Parse with …」は使わず、左クリックする。全問取るときは「問題」タブの一覧ページで押す |
+| ブラウザに `… AtCoderProblemParser` のエラー | AtCoder のページを書き換える拡張機能やユーザースクリプト（AtCoder Easy Test v2 など）と衝突していることがある。一時的に止めて試す |
 | `oj（online-judge-tools）が見つかりません` | `pipx install online-judge-tools` で入れる |
 | `main.* が複数あります` | `cc-run main.cpp` のようにファイルを指定する |
 | `test/*.in がありません` | `cc-listen` で取り直すか、`oj d URL` で取得する |
