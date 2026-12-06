@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""競プロ用の実行・ストレステスト。cc-run と cc-stress は同じファイル（呼ばれた名前で動作が変わる）。
+
+cc-run [FILE] [-d] [-j JUDGE] [-- oj t に渡す引数...]
+    FILE をコンパイル（変更があったときだけ）して test/ のケースを oj t で判定する。
+    FILE を省くと main.* を使う。制限時間・メモリは problem.json（cc-listen が保存）から読む。
+    -d       デバッグビルド（AddressSanitizer / UB sanitizer / _GLIBCXX_DEBUG）
+    -j FILE  インタラクティブ問題のジャッジ（problem.json が interactive なら judge.* を自動で使う）
+    例: cc-run -- -e 1e-6        # 小数の誤差を許す
+
+  インタラクティブ問題:
+    ジャッジと解答の標準入出力をつないで中継する。test/*.in（sample-* を除く）があればケースごとに
+    ジャッジの第1引数にそのファイルのパスを渡す（秘密の値などを書いておく）。無ければ引数なしで1回。
+    判定: ジャッジと解答がともに終了コード 0 = AC / ジャッジが非0 = WA / 解答が先に異常終了 = RE /
+    時間切れ = TLE。失敗したケースはやり取りの最後を表示する（> 解答→ジャッジ、< ジャッジ→解答）。
+
+cc-stress [FILE] [-n NAIVE] [-g GEN] [-c COUNT] [--seed S] [-t TL] [-e EPS] [-d] [-j JUDGE] [--init]
+    GEN で入力を作り、NAIVE（愚直解）と FILE の出力を比べる。食い違い・RE・TLE が
+    見つかったら止まり、そのケースを test/stress-<seed>.in/.out に保存する
+    （以後の cc-run でも回る）。GEN は第1引数にシード（整数）を受け取って入力を出力する。
+    NAIVE と GEN を省くと naive.* / gen.* を使う。
+    --init   gen.py の雛形と、naive.<拡張子>（FILE のコピー）を作る（既にあれば作らない）
+    ヒント: NAIVE に FILE 自身を渡すと、出力は比べずに RE・TLE だけを探す。
+
+  インタラクティブ問題（problem.json が interactive か -j JUDGE を指定）:
+    愚直解は使わない。GEN が出力した秘密データをファイルにしてジャッジの第1引数に渡し、
+    ジャッジの判定で止まる。失敗したケースは test/stress-<seed>.in に保存する。
+    --init では gen.py（秘密データの生成）と judge.py（数当ての雛形）を作る。
+"""
+
+import argparse
+import json
+import math
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from functools import cache
+from pathlib import Path
+
+SOURCE_EXTS = [".cpp", ".cc", ".c", ".py"]
+CXX_BASE = ["-std=gnu++23", "-O2", "-g", "-Wall", "-Wextra", "-DLOCAL"]
+CXX_DEBUG = ["-std=gnu++23", "-O1", "-g", "-Wall", "-Wextra", "-DLOCAL",
+             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-D_GLIBCXX_DEBUG"]
+C_BASE = ["-O2", "-g", "-Wall", "-Wextra", "-DLOCAL"]
+C_DEBUG = ["-O1", "-g", "-Wall", "-Wextra", "-DLOCAL",
+           "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+# 子プロセスの出力は不正な UTF-8 が混ざっても落ちないようにする
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+RED, GREEN, YELLOW, DIM, RESET = ("\033[31m", "\033[32m", "\033[33m", "\033[2m", "\033[0m") \
+    if sys.stdout.isatty() else ("",) * 5
+
+
+def die(msg: str, code: int = 2):
+    print(f"{RED}{msg}{RESET}", file=sys.stderr)
+    sys.exit(code)
+
+
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+# ---------------------------------------------------------------- 設定
+
+def config_file() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "cc-tools" / "config.json"
+
+
+@cache
+def load_config() -> dict:
+    f = config_file()
+    try:
+        data = json.loads(f.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        die(f"{f} を読めません: {e}")
+    if not isinstance(data, dict):
+        die(f"{f} は JSON オブジェクト（{{...}}）にしてください")
+    return data
+
+
+@cache
+def acl_flags() -> tuple[str, ...]:
+    """AtCoder Library（atcoder/ を含むディレクトリ）を -I に足す。環境変数 ACL_DIR が設定ファイルより優先。"""
+    d = os.environ.get("ACL_DIR") or load_config().get("acl_dir")
+    if not d:
+        return ()
+    if not isinstance(d, str):
+        die(f"{config_file()} の acl_dir は文字列にしてください")
+    p = Path(d).expanduser()
+    if not (p / "atcoder").is_dir():
+        print(f"warning: {p}/atcoder がないので AtCoder Library は使いません", file=sys.stderr)
+        return ()
+    return (f"-I{p}",)
+
+
+# ---------------------------------------------------------------- ソースの特定とビルド
+
+def arg_path(name: str | None) -> Path | None:
+    """コマンドラインで指定されたパスを、chdir する前に絶対パスにしておく。"""
+    return Path(name).expanduser().resolve() if name else None
+
+
+def candidates(stem: str) -> list[Path]:
+    return [p.resolve() for ext in SOURCE_EXTS
+            for p in Path.cwd().glob(f"{stem}{ext}") if p.is_file()]
+
+
+def find_source(path: Path | None, stem: str, required: bool = True) -> Path | None:
+    """path が指定されていればそれ、無ければカレントの <stem>.* を探す。
+    候補が複数あるときは（required に関係なく）止める。見つからないとき required=False なら None。"""
+    if path:
+        if path.is_file():
+            return path
+        if required:
+            die(f"{path} がありません")
+        return None
+    found = candidates(stem)
+    if len(found) > 1:
+        die(f"{stem}.* が複数あります: {', '.join(p.name for p in found)}（どれか指定してください）")
+    if found:
+        return found[0]
+    if required:
+        die(f"{stem}.* が見つかりません（ファイル名を指定してください）")
+    return None
+
+
+def build(src: Path, debug: bool = False) -> list[str]:
+    """実行コマンドを返す。コンパイル言語は変更があるときだけビルドする。"""
+    ext = src.suffix
+    if ext == ".py":
+        use_pypy = env_flag("CC_PYPY") and shutil.which("pypy3")
+        return ["pypy3" if use_pypy else "python3", str(src)]
+    if ext in (".cpp", ".cc"):
+        compiler = os.environ.get("CXX", "g++")
+        flags = (CXX_DEBUG if debug else CXX_BASE) + list(acl_flags()) \
+            + shlex.split(os.environ.get("CXXFLAGS", ""))
+        libs: list[str] = []
+    elif ext == ".c":
+        compiler = os.environ.get("CC", "gcc")
+        flags = (C_DEBUG if debug else C_BASE) + shlex.split(os.environ.get("CFLAGS", ""))
+        libs = ["-lm"]
+    else:
+        die(f"{ext} には対応していません")
+
+    out_dir = src.parent / ".build"
+    out_dir.mkdir(exist_ok=True)
+    # main.cpp と main.cc、通常とデバッグで別のファイルにする
+    exe = out_dir / f"{src.name}{'.debug' if debug else ''}.bin"
+    stamp = out_dir / f"{exe.name}.flags"
+    sig = json.dumps([compiler, flags, libs, str(src)])
+    if exe.exists() and stamp.exists() and stamp.read_text() == sig \
+            and exe.stat().st_mtime >= src.stat().st_mtime:
+        return [str(exe)]
+    print(f"{DIM}compile {src.name}{' (debug)' if debug else ''} ...{RESET}", file=sys.stderr)
+    t = time.monotonic()
+    r = subprocess.run([compiler, *flags, str(src), "-o", str(exe), *libs])
+    if r.returncode != 0:
+        exe.unlink(missing_ok=True)
+        die("コンパイルエラー", 1)
+    stamp.write_text(sig)
+    print(f"{DIM}  done ({time.monotonic() - t:.1f}s){RESET}", file=sys.stderr)
+    return [str(exe)]
+
+
+def load_problem(d: Path) -> dict:
+    try:
+        data = json.loads((d / "problem.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def time_limit(prob: dict, override: float | None, debug: bool) -> float:
+    tl = override if override is not None else (prob.get("timeLimit") or 2000) / 1000
+    return tl * 5 if debug else tl  # sanitizer で遅くなる分
+
+
+# ---------------------------------------------------------------- cc-run
+
+def cmd_run(argv: list[str]):
+    extra: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="cc-run", description="test/ のケースで判定する")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("-d", "--debug", action="store_true", help="sanitizer 付きでビルド")
+    ap.add_argument("-j", "--judge", help="インタラクティブ問題のジャッジ")
+    a = ap.parse_args(argv)
+    judge_arg = arg_path(a.judge)
+
+    src = find_source(arg_path(a.file), "main")
+    os.chdir(src.parent)
+    prob = load_problem(src.parent)
+    tl = time_limit(prob, None, a.debug)
+
+    if judge_arg or prob.get("interactive"):
+        judge_src = find_source(judge_arg, "judge", required=bool(judge_arg))
+        if not judge_src:
+            die("インタラクティブ問題です。ジャッジを -j で指定するか judge.* を置いてください")
+        cmd = build(src, a.debug)
+        sys.exit(run_interactive(cmd, build(judge_src), tl))
+
+    if not any(Path("test").glob("*.in")):
+        die("test/*.in がありません（cc-listen か oj d で取得してください）")
+    if not shutil.which("oj"):
+        die("oj（online-judge-tools）が見つかりません: pipx install online-judge-tools")
+    cmd = build(src, a.debug)
+    oj = ["oj", "t", "-c", shlex.join(cmd), "-d", "test", "-t", str(tl)]
+    if prob.get("memoryLimit") and Path("/usr/bin/time").exists() and not a.debug:
+        oj += ["--mle", str(prob["memoryLimit"])]
+    sys.exit(subprocess.run(oj + extra).returncode)
+
+
+# ---------------------------------------------------------------- インタラクティブ
+
+def interact_once(sol: list[str], judge: list[str], timeout: float):
+    """解答とジャッジをつないで1回走らせる。
+    戻り値: (判定, やり取りのログ, 状態, ジャッジの stderr, 解答の stderr, 秒)"""
+    log: deque[str] = deque(maxlen=200)  # 表示するのは最後の方だけ
+    state = {"lines": 0, "after_judge": 0}
+    lock = threading.Lock()
+    ends: dict[str, float] = {}
+    errs: dict[str, list[str]] = {"judge": [], "sol": []}
+    t0 = time.monotonic()
+    procs: list[subprocess.Popen] = []
+
+    def pump(src, dst, tag):
+        closed = False
+        try:
+            for line in src:
+                if closed:
+                    if tag == ">":  # ジャッジが終了した後の解答の出力は数えるだけ
+                        with lock:
+                            state["after_judge"] += 1
+                    continue
+                with lock:
+                    log.append(f"{tag} {line.rstrip(chr(10))}")
+                    state["lines"] += 1
+                try:
+                    dst.write(line)
+                    dst.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    closed = True
+                    if tag == ">":
+                        with lock:
+                            log.append("  （↑ ジャッジが終了していたため届いていない）")
+                            state["after_judge"] += 1
+        finally:
+            try:
+                dst.close()
+            except (BrokenPipeError, ValueError, OSError):
+                pass
+
+    def drain(src, key):
+        errs[key].append(src.read())
+
+    def waiter(p, key):
+        p.wait()
+        ends[key] = time.monotonic()
+
+    try:
+        js = subprocess.Popen(judge, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=1, **TEXT)
+        procs.append(js)
+        sp = subprocess.Popen(sol, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=1, **TEXT)
+        procs.append(sp)
+        threads = [threading.Thread(target=pump, args=(sp.stdout, js.stdin, ">"), daemon=True),
+                   threading.Thread(target=pump, args=(js.stdout, sp.stdin, "<"), daemon=True),
+                   threading.Thread(target=drain, args=(js.stderr, "judge"), daemon=True),
+                   threading.Thread(target=drain, args=(sp.stderr, "sol"), daemon=True)]
+        wj = threading.Thread(target=waiter, args=(js, "judge"), daemon=True)
+        ws = threading.Thread(target=waiter, args=(sp, "sol"), daemon=True)
+        for th in [*threads, wj, ws]:
+            th.start()
+
+        timed_out = lingered = False
+        wj.join(timeout)
+        if wj.is_alive():
+            timed_out = True
+        else:
+            # ジャッジが終わったら、解答には短い猶予だけ与える
+            ws.join(0.5)
+            lingered = ws.is_alive()
+    finally:
+        # Ctrl-C などで抜けても子プロセスを残さない
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            p.wait()
+    elapsed = time.monotonic() - t0
+    for th in threads:
+        th.join(timeout=1)
+
+    sol_crashed = not lingered and not timed_out and sp.returncode != 0
+    # 解答がジャッジより先に異常終了したなら RE。ジャッジが先に非0で終わり、
+    # 入力が途切れた解答が後から異常終了したのは WA の巻き添えなので WA にする。
+    sol_first = "sol" in ends and ends["sol"] <= ends.get("judge", math.inf)
+    if timed_out:
+        verdict = "TLE"
+    elif sol_crashed and (js.returncode == 0 or sol_first):
+        verdict = f"RE (exit {sp.returncode})"
+    elif js.returncode != 0:
+        verdict = f"WA (judge exit {js.returncode})"
+    elif lingered:
+        verdict = "TLE (終了しない)"
+    else:
+        verdict = "AC"
+    return verdict, list(log), state, "".join(errs["judge"]), "".join(errs["sol"]), elapsed
+
+
+def interactive_cases() -> list[Path]:
+    """ジャッジに渡す秘密データ。sample-* は問題文の入出力例でジャッジ用ではないので除く。"""
+    if not Path("test").is_dir():
+        return []
+    return sorted(c for c in Path("test").glob("*.in") if not c.name.startswith("sample-"))
+
+
+def interactive_timeout(tl: float) -> float:
+    # 中継とジャッジの分を見込んで、制限時間より長めに待つ
+    return max(tl * 2, tl + 2)
+
+
+def report_interactive(verdict, log, st, jerr, serr):
+    if verdict.startswith("TLE"):
+        print(f"  {YELLOW}出力の flush 忘れ、または相手の入力待ちで止まっていないか確認してください{RESET}")
+    tail = log[-20:]
+    if st["lines"] > len(tail):
+        print(f"  {DIM}…（最後の {len(tail)} 行）{RESET}")
+    for line in tail:
+        print(f"  {line}")
+    if st["after_judge"]:
+        print(f"  {YELLOW}ジャッジ終了後も解答が {st['after_judge']} 行出力していました{RESET}")
+    if jerr.strip():
+        print(f"  --- judge stderr\n{clip(jerr)}")
+    if serr.strip():
+        print(f"  --- your stderr\n{clip(serr)}")
+
+
+def run_interactive(sol: list[str], judge: list[str], tl: float) -> int:
+    runs = [(c.stem, [str(c)]) for c in interactive_cases()] or [("(引数なし)", [])]
+    ok = 0
+    for name, args in runs:
+        verdict, log, st, jerr, serr, el = interact_once(sol, judge + args, interactive_timeout(tl))
+        color = GREEN if verdict == "AC" else RED
+        print(f"{color}{verdict:<20}{RESET} {name}  {el * 1000:.0f}ms  "
+              f"{DIM}({st['lines']} 行のやり取り){RESET}")
+        if verdict == "AC":
+            ok += 1
+        else:
+            report_interactive(verdict, log, st, jerr, serr)
+    total = len(runs)
+    color = GREEN if ok == total else RED
+    print(f"{color}{ok} / {total} AC{RESET}")
+    return 0 if ok == total else 1
+
+
+# ---------------------------------------------------------------- cc-stress
+
+GEN_TEMPLATE = '''import random
+import sys
+
+random.seed(int(sys.argv[1]))  # cc-stress がシードを渡す。同じシードなら同じ入力になる
+
+# 小さい値で作ると、見つかった反例を手で追いやすい
+n = random.randint(1, 8)
+a = [random.randint(1, 10) for _ in range(n)]
+print(n)
+print(*a)
+'''
+
+GEN_SECRET_TEMPLATE = '''import random
+import sys
+
+random.seed(int(sys.argv[1]))  # cc-stress がシードを渡す
+
+# ジャッジに渡す秘密データ（ここでは数当ての N と答え X）
+n = random.choice([1, 2, 10, 10**6])
+print(n, random.randint(1, n))
+'''
+
+JUDGE_TEMPLATE = '''import sys
+
+# 第1引数: 秘密データのファイル（cc-stress なら gen.py の出力、cc-run なら test/*.in）
+# 標準入出力で解答とやり取りし、終了コード 0 = AC / それ以外 = WA。理由は stderr へ。
+# print には必ず flush=True を付ける。
+if len(sys.argv) < 2:
+    sys.exit("秘密データのファイルを第1引数で渡してください（cc-run なら test/1.in などを置く）")
+n, x = map(int, open(sys.argv[1]).read().split())
+print(n, flush=True)
+
+LIMIT = 25
+for q in range(LIMIT + 1):
+    line = sys.stdin.readline().split()
+    if not line:
+        sys.exit("解答が回答せずに終了した")
+    if line[0] == "!":
+        if int(line[1]) == x:
+            sys.exit(0)
+        sys.exit(f"不正解: {line[1]}（正解 {x}）")
+    if q == LIMIT:
+        sys.exit(f"質問が {LIMIT} 回を超えた")
+    k = int(line[1])
+    print(1 if x <= k else 0, flush=True)
+'''
+
+
+def same_output(exp: str, act: str, eps: float | None) -> bool:
+    e, a = exp.split(), act.split()
+    if len(e) != len(a):
+        return False
+    for x, y in zip(e, a):
+        if x == y:
+            continue
+        if eps is None:
+            return False
+        try:
+            fx, fy = float(x), float(y)
+        except ValueError:
+            return False
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return False
+        if abs(fx - fy) > eps * max(1.0, abs(fx)):
+            return False
+    return True
+
+
+def run_one(cmd: list[str], inp: str, timeout: float):
+    t = time.monotonic()
+    try:
+        r = subprocess.run(cmd, input=inp, capture_output=True, timeout=timeout, **TEXT)
+    except subprocess.TimeoutExpired:
+        return "TLE", "", "", timeout
+    return ("RE" if r.returncode != 0 else "OK"), r.stdout, r.stderr, time.monotonic() - t
+
+
+def clip(s: str, n: int = 25) -> str:
+    lines = s.splitlines()
+    body = "\n".join(line if len(line) <= 200 else line[:200] + " …" for line in lines[:n])
+    return body + (f"\n{DIM}…（{len(lines)} 行中 {n} 行を表示）{RESET}" if len(lines) > n else "")
+
+
+def create(path: Path, content: str | None, copy_from: Path | None, note: str):
+    if path.exists():
+        print(f"{DIM}既にあるので作りません: {path.name}{RESET}")
+        return
+    if copy_from:
+        shutil.copyfile(copy_from, path)
+    else:
+        path.write_text(content or "")
+    print(f"作成: {path.name}{note}")
+
+
+def run_gen(gen: list[str], seed: int) -> str:
+    status, out, err, _ = run_one(gen + [str(seed)], "", 30)
+    if status != "OK":
+        print(f"\n{RED}生成器が失敗 (seed {seed}, {status}){RESET}\n{clip(err)}")
+        sys.exit(2)
+    return out
+
+
+def stress_interactive(a, src: Path, judge_arg: Path | None, gen_arg: Path | None, tl: float):
+    if a.init:
+        gen_path = gen_arg or (None if candidates("gen") else Path("gen.py"))
+        if gen_path:
+            create(gen_path, GEN_SECRET_TEMPLATE, None, "（秘密データの生成）")
+        judge_path = judge_arg or (None if candidates("judge") else Path("judge.py"))
+        if judge_path:
+            create(judge_path, JUDGE_TEMPLATE, None, "（数当ての雛形。問題に合わせて書き換えてください）")
+        return
+
+    judge_src = find_source(judge_arg, "judge", required=bool(judge_arg))
+    if not judge_src:
+        die("インタラクティブ問題です。ジャッジを -j で指定するか judge.* を置いてください"
+            "（cc-stress --init で雛形を作れます）")
+    gen_src = find_source(gen_arg, "gen")
+    sol = build(src, a.debug)
+    judge = build(judge_src)
+    gen = build(gen_src)
+    timeout = interactive_timeout(tl)
+
+    print(f"{DIM}{src.name} を {judge_src.name} で判定, gen {gen_src.name}, "
+          f"seed {a.seed}..{a.seed + a.count - 1}, TL {tl}s{RESET}")
+    t0 = time.monotonic()
+    worst = 0.0
+    secret_file = (Path(".build") / "stress-secret.in").resolve()
+    secret_file.parent.mkdir(exist_ok=True)
+    for seed in range(a.seed, a.seed + a.count):
+        secret = run_gen(gen, seed)
+        secret_file.write_text(secret)
+        verdict, log, st, jerr, serr, el = interact_once(sol, judge + [str(secret_file)], timeout)
+        worst = max(worst, el)
+        if verdict == "AC":
+            if sys.stdout.isatty():
+                print(f"\r{GREEN}ok{RESET} seed {seed}  max {worst * 1000:.0f}ms", end="", flush=True)
+            continue
+        Path("test").mkdir(exist_ok=True)
+        saved = Path("test") / f"stress-{seed}.in"
+        saved.write_text(secret)
+        print(f"\r{RED}{verdict}{RESET} seed {seed}  {el * 1000:.0f}ms  → {saved} に保存")
+        print(f"--- secret\n{clip(secret)}")
+        print(f"--- やり取り（{st['lines']} 行。> 解答→ジャッジ、< ジャッジ→解答）")
+        report_interactive(verdict, log, st, jerr, serr)
+        sys.exit(1)
+    print(f"\n{GREEN}{a.count} ケースすべて AC{RESET}  ({time.monotonic() - t0:.1f}s)")
+
+
+def cmd_stress(argv: list[str]):
+    ap = argparse.ArgumentParser(prog="cc-stress", description="愚直解と比べて反例を探す")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("-n", "--naive", help="愚直解（既定: naive.*）。FILE 自身なら RE・TLE だけを探す")
+    ap.add_argument("-g", "--gen", help="入力生成器（既定: gen.*）")
+    ap.add_argument("-c", "--count", type=int, default=1000, help="試す回数（既定 1000）")
+    ap.add_argument("--seed", type=int, default=1, help="最初のシード（既定 1）")
+    ap.add_argument("-t", "--tl", type=float, help="FILE の制限時間 [s]（既定: problem.json か 2）")
+    ap.add_argument("-e", "--eps", type=float, help="小数の許容誤差（相対・絶対の大きい方）")
+    ap.add_argument("-d", "--debug", action="store_true", help="FILE を sanitizer 付きでビルド")
+    ap.add_argument("-j", "--judge", help="インタラクティブ問題のジャッジ（既定: judge.*）")
+    ap.add_argument("--init", action="store_true", help="gen.py と naive.*（または judge.py）の雛形を作る")
+    a = ap.parse_args(argv)
+    naive_arg, gen_arg, judge_arg = arg_path(a.naive), arg_path(a.gen), arg_path(a.judge)
+
+    src = find_source(arg_path(a.file), "main")
+    os.chdir(src.parent)
+    prob = load_problem(src.parent)
+    tl = time_limit(prob, a.tl, a.debug)
+
+    if judge_arg or prob.get("interactive"):
+        stress_interactive(a, src, judge_arg, gen_arg, tl)
+        return
+
+    if a.init:
+        gen_path = gen_arg or (None if candidates("gen") else Path("gen.py"))
+        if gen_path:
+            create(gen_path, GEN_TEMPLATE, None, "")
+        naive_path = naive_arg or (None if candidates("naive") else Path(f"naive{src.suffix}"))
+        if naive_path:
+            create(naive_path, None, src, f"（{src.name} のコピー。愚直解に書き換えてください）")
+        return
+
+    naive_src = find_source(naive_arg, "naive")
+    gen_src = find_source(gen_arg, "gen")
+    # 愚直解が FILE 自身なら出力は比べず、RE・TLE だけを探す（-d なら sanitizer で検出）
+    crash_only = naive_src == src
+    sol = build(src, a.debug)
+    naive = None if crash_only else build(naive_src)
+    gen = build(gen_src)
+    slow_limit = max(10.0, tl * 10)
+
+    what = "RE・TLE だけを探す" if crash_only else f"vs {naive_src.name}"
+    print(f"{DIM}{src.name} {what}, gen {gen_src.name}, "
+          f"seed {a.seed}..{a.seed + a.count - 1}, TL {tl}s{RESET}")
+    t0 = time.monotonic()
+    worst = 0.0
+    for seed in range(a.seed, a.seed + a.count):
+        inp = run_gen(gen, seed)
+        exp = None
+        if naive:
+            st_n, exp, err_n, _ = run_one(naive, inp, slow_limit)
+            if st_n != "OK":
+                print(f"\n{RED}愚直解が {st_n} (seed {seed}){RESET}\n--- input\n{clip(inp)}\n{clip(err_n)}")
+                sys.exit(2)
+        st, out, err, el = run_one(sol, inp, tl)
+        worst = max(worst, el)
+        if st == "OK" and (exp is None or same_output(exp, out, a.eps)):
+            if sys.stdout.isatty():
+                print(f"\r{GREEN}ok{RESET} seed {seed}  max {worst * 1000:.0f}ms", end="", flush=True)
+            continue
+
+        verdict = st if st != "OK" else "WA"
+        Path("test").mkdir(exist_ok=True)
+        base = Path("test") / f"stress-{seed}"
+        Path(f"{base}.in").write_text(inp)
+        if exp is not None:
+            Path(f"{base}.out").write_text(exp)
+            print(f"\r{RED}{verdict}{RESET} seed {seed}  → {base}.in / .out に保存")
+        else:
+            print(f"\r{RED}{verdict}{RESET} seed {seed}  → {base}.in に保存")
+        print(f"--- input\n{clip(inp)}")
+        if exp is not None:
+            print(f"--- expected ({naive_src.name})\n{clip(exp)}")
+        if verdict == "WA":
+            print(f"--- actual ({src.name})\n{clip(out)}")
+        if err.strip():
+            print(f"--- stderr\n{clip(err)}")
+        sys.exit(1)
+    print(f"\n{GREEN}{a.count} ケースすべて{'正常終了' if crash_only else '一致'}{RESET}"
+          f"  ({time.monotonic() - t0:.1f}s)")
+
+
+if __name__ == "__main__":
+    name = Path(sys.argv[0]).name
+    try:
+        (cmd_stress if "stress" in name else cmd_run)(sys.argv[1:])
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        sys.exit(130)

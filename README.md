@@ -1,0 +1,295 @@
+# cc-tools
+
+競技プログラミング用の小さな CLI ツール集です。VS Code 拡張（[Fast Olympic Coding](https://github.com/celonymire/vscode-fastolympiccoding) や [Competitive Programming Helper](https://github.com/agrawal-d/cph)）でできることを、ターミナルだけで行います。
+
+| コマンド | やること |
+|---|---|
+| `cc-listen` | ブラウザ拡張 [Competitive Companion](https://github.com/jmerle/competitive-companion) から問題を受け取り、サンプルを保存する |
+| `cc-run` | コンパイルしてサンプルで判定する。インタラクティブ問題にも対応 |
+| `cc-stress` | ランダムな入力で愚直解やジャッジと比べ、反例を探す |
+
+### なぜ作ったか
+
+AtCoder のログインに Cloudflare の確認が入るようになり、`oj login` や `acc login` のような、ツールが自分でログインする方式は通りにくくなりました。
+
+`cc-listen` は、問題ページを **ログイン済みのブラウザ** に読んでもらい、その内容を受け取るだけです。ツールから AtCoder にはアクセスしないので、ログインも Cloudflare も関係ありません。
+
+---
+
+## 必要なもの
+
+- Python 3.10 以上
+- [online-judge-tools](https://github.com/online-judge-tools/oj)（`oj`）：`cc-run` が判定に使う。ログインは不要
+- `g++` / `gcc`（C++ / C を使う場合）
+- ブラウザ拡張 [Competitive Companion](https://github.com/jmerle/competitive-companion)
+- 任意：GNU time（`/usr/bin/time`）。あるとメモリ使用量も判定する
+
+Ubuntu（WSL2）で動作を確認しています。WSL2 では、Windows 側のブラウザから送られた問題もそのまま受け取れます。
+
+## インストール
+
+```bash
+git clone https://github.com/wellover23/cc-tools.git
+cd cc-tools
+./install.sh
+```
+
+`install.sh` は `bin/` のコマンドを `~/.local/bin` にシンボリックリンクで置きます。置き場所は `PREFIX=/usr/local ./install.sh` のように変えられます。リンクなので、`git pull` すればそのまま更新されます。
+
+online-judge-tools が入っていなければ、先に入れてください。
+
+```bash
+pipx install online-judge-tools
+```
+
+Competitive Companion 側の設定は要りません。`cc-listen` は、拡張機能がもともと送信先にしている 10045 番ポートで待ち受けます。
+
+---
+
+## いつもの流れ
+
+```bash
+# 1. 受信サーバを立てておく（ターミナルを 1 つ占有する）
+cd ~/atcoder && cc-listen -t ~/template.cpp
+
+# 2. ブラウザで問題（またはコンテストのトップ）を開き、Competitive Companion のボタンを押す
+#    → ✔ abc300/a/  A - N-choice question  TL 2000ms  samples 3  +main.cpp
+
+# 3. 別のターミナルで解いて判定する
+cd ~/atcoder/abc300/a
+cc-run
+
+# 4. WA が取れないときは、反例を探す
+cc-stress --init     # gen.py と naive.cpp の雛形ができる → 書き換える
+cc-stress
+
+# 5. 提出はブラウザから手で
+```
+
+---
+
+## cc-listen
+
+```bash
+cc-listen [-r ROOT] [-t TEMPLATE] [-p PORT]
+```
+
+| オプション | 意味 | 既定 |
+|---|---|---|
+| `-r ROOT` | 保存先のルート | カレントディレクトリ |
+| `-t FILE` | 新しい問題ディレクトリに `main.<拡張子>` としてコピーする雛形 | なし |
+| `-p PORT` | 待ち受けるポート | 10045 |
+
+- コンテストのページでボタンを押せば、全問まとめて受け取ります。
+- 同じ問題をもう一度送ると、**サンプル（`sample-*`）だけ** を上書きします。自分で足したケースや書きかけの `main.cpp` は消しません。
+- `localhost` でのみ待ち受け、保存先のルートの外には書き込みません。
+- 止めるときは Ctrl-C。
+
+保存先のディレクトリ：
+
+| サイト | 場所 | 例 |
+|---|---|---|
+| AtCoder | `<ROOT>/<コンテスト>/<問題記号>/` | `abc300/a/` |
+| その他 | `<ROOT>/<サイト名>/<問題名>/` | `Codeforces/GCastleDefense/` |
+
+---
+
+## cc-run
+
+```bash
+cc-run [FILE] [-d] [-j JUDGE] [-- oj t に渡す引数...]
+```
+
+- `FILE` を省くと `main.*` を使います（`main.cpp` と `main.py` が両方あるときは指定が必要）。
+- コンパイルするのは、ソースかフラグが変わったときだけです。2 回目以降はすぐ判定に入ります。
+- 判定は `oj t` で行い、`test/` の `*.in` / `*.out` をすべて使います。制限時間とメモリ上限は `problem.json` から読みます（無ければ 2 秒）。
+
+| 使い方 | 意味 |
+|---|---|
+| `cc-run` | `main.*` を判定する |
+| `cc-run wa.cpp` | 別のファイルを判定する |
+| `cc-run -d` | デバッグビルド（AddressSanitizer・UB sanitizer・`_GLIBCXX_DEBUG`）。配列外参照などで止まり、場所を表示する。制限時間は 5 倍に緩める |
+| `cc-run -- -e 1e-6` | `--` 以降は `oj t` にそのまま渡る。この例は小数の誤差許容 |
+| `cc-run -j judge.py` | インタラクティブ問題として判定する（後述） |
+
+---
+
+## cc-stress（通常の問題）
+
+```bash
+cc-stress [FILE] [-n NAIVE] [-g GEN] [-c COUNT] [--seed S] [-t TL] [-e EPS] [-d] [-j JUDGE] [--init]
+```
+
+`gen.*` が作った入力で、`naive.*`（遅くても確実な解）と `FILE` を実行して答えを比べます。
+食い違い・RE・TLE が出たらそこで止まり、入力と両者の出力を表示します。
+
+```
+WA seed 2  → test/stress-2.in / .out に保存
+--- input
+1
+-8
+--- expected (naive.py)
+-8
+--- actual (main.cpp)
+0
+```
+
+- 見つかったケースは `test/stress-<seed>.in/.out` に保存されるので、直したあと `cc-run` でそのまま確かめられます。
+- **生成器はシードを第 1 引数で受け取り**、それで乱数を初期化してください。同じシードなら同じ入力になり、反例を再現できます。`cc-stress --init` で作られる `gen.py` はそうなっています。
+- 小さい値の入力を作るほうが、見つかった反例を手で追いやすくなります。
+- 出力の比較では空白と改行の違いを無視します。小数は `-e 1e-6` で誤差を許します。
+
+| オプション | 意味 | 既定 |
+|---|---|---|
+| `-n FILE` | 愚直解 | `naive.*` |
+| `-g FILE` | 入力の生成器 | `gen.*` |
+| `-c N` | 試す回数 | 1000 |
+| `--seed S` | 最初のシード | 1 |
+| `-t SEC` | FILE の制限時間（秒） | `problem.json`、無ければ 2 |
+| `-e EPS` | 小数の許容誤差（相対・絶対の大きい方） | なし（完全一致） |
+| `-d` | FILE をデバッグビルドで実行する | |
+| `-j FILE` | インタラクティブ問題のジャッジ（後述） | `judge.*` |
+| `--init` | `gen.py` と `naive.<拡張子>`（FILE のコピー）を作る。既にあるファイルは上書きしない | |
+
+**ヒント**：`cc-stress -n main.cpp` のように愚直解に FILE 自身を渡すと、愚直解は実行せず、出力も比べずに **RE と TLE だけ** を探します。見つかった入力は `test/stress-<seed>.in` に保存します（期待出力が無いので `.out` は作りません。`cc-run` では正常終了すれば AC 扱いになります）。`-d` と組み合わせる（`cc-stress -n main.cpp -d`）と、sanitizer が検出する配列外参照なども探せます。
+
+---
+
+## インタラクティブ問題
+
+`problem.json` がインタラクティブ問題になっているとき（`cc-listen` が自動で記録）か、`-j` を付けたときにこのモードになります。ジャッジは `judge.*` を自動で使います。
+
+### ジャッジの書き方
+
+- 第 1 引数で **秘密データのファイルのパス** を受け取る（数当てなら答えの値など）。
+- 標準入出力で解答とやり取りする。**`print(..., flush=True)` を忘れずに。**
+- 正解なら終了コード 0、不正解なら 0 以外で終わる。理由を stderr に書くと表示されます（Python なら `sys.exit("理由")` で済む）。
+
+`cc-stress --init` を実行すると、数当ての `judge.py` と、秘密データを作る `gen.py` の雛形ができます（既にあるファイルは上書きしません）。
+この `judge.py` は秘密データのファイルを必須とするので、`cc-run` で使うときは `test/1.in` のように秘密データを置いてください。
+
+### cc-run（ジャッジでの判定）
+
+```bash
+cc-run                 # judge.* を自動で使う
+cc-run -j my_judge.py
+```
+
+- `test/*.in` を 1 つずつ、秘密データとしてジャッジに渡します。ただし **`sample-*` は使いません**。問題文の入出力例であって、ジャッジ用のデータではないからです。秘密データは `1.in` や `stress-*.in` のような名前で置いてください。
+- 秘密データが 1 つも無ければ、ジャッジを引数なしで 1 回だけ実行します（ジャッジが自分で乱数を使う場合など）。
+
+| 判定 | 条件 |
+|---|---|
+| AC | ジャッジが終了コード 0 で終わり、解答もその後 0.5 秒以内に終了コード 0 で終わった |
+| WA | ジャッジが 0 以外で終わった（そのせいで入力が途切れた解答が後から異常終了しても WA） |
+| RE | 解答がジャッジより先に異常終了した（またはジャッジは 0 なのに解答が異常終了した） |
+| TLE | 制限時間の 2 倍（最低でも制限時間 + 2 秒）を過ぎても終わらない |
+| TLE (終了しない) | ジャッジが終わったあと 0.5 秒以内に解答が終わらない |
+
+失敗したケースでは、やり取りの最後の 20 行を表示します（`>` は解答→ジャッジ、`<` はジャッジ→解答）。
+
+### cc-stress（インタラクティブ）
+
+```bash
+cc-stress --init                # gen.py と judge.py の雛形
+cc-stress
+cc-stress -j my_judge.py -c 500 # ジャッジを指定する（problem.json が無くてもこのモードになる）
+```
+
+`gen.py` がシードから秘密データを作り、それをジャッジに渡して判定します。愚直解は使いません。
+失敗したら秘密データを `test/stress-<seed>.in` に保存し、やり取りを表示して止まります。
+
+```
+WA (judge exit 1) seed 4  17ms  → test/stress-4.in に保存
+--- secret
+2 2
+--- やり取り（2 行。> 解答→ジャッジ、< ジャッジ→解答）
+  < 2
+  > ! 1
+  --- judge stderr
+不正解: 1（正解 2）
+```
+
+### flush について
+
+C++ は `cin` を読む前に自動で `cout` を flush するので、`"\n"` だけでも普通は詰まりません。
+詰まるのは、高速化のために `cin.tie(nullptr)` を書いたときです。その場合は `endl` か `cout << flush` を使ってください。
+詰まると TLE になり、「flush 忘れでは？」と表示されます。
+
+---
+
+## 問題ディレクトリの中身
+
+```
+abc300/a/
+├── main.cpp          # -t で渡した雛形のコピー（既にあれば上書きしない）
+├── problem.json      # URL・制限時間・メモリ上限・インタラクティブかどうか
+├── test/
+│   ├── sample-1.in   # cc-listen が保存（再取得で上書き）
+│   ├── sample-1.out
+│   ├── stress-2.in   # cc-stress が見つけた反例
+│   └── stress-2.out
+├── gen.py / naive.cpp / judge.py   # cc-stress --init で作るもの
+└── .build/           # コンパイル結果（消しても次回作り直すだけ）
+```
+
+---
+
+## コンパイルと設定
+
+| 言語 | コマンド |
+|---|---|
+| C++（`.cpp` `.cc`） | `g++ -std=gnu++23 -O2 -g -Wall -Wextra -DLOCAL` |
+| C（`.c`） | `gcc -O2 -g -Wall -Wextra -DLOCAL ... -lm`（`-std` は付けず、コンパイラの既定に任せる） |
+| Python（`.py`） | `python3` |
+
+`-DLOCAL` が付くので、`#ifdef LOCAL` でデバッグ出力を手元だけに出せます。
+
+### AtCoder Library
+
+[AtCoder Library](https://github.com/atcoder/ac-library) を使うときは、`atcoder/` フォルダを含むディレクトリを設定ファイルに書きます。
+
+`~/.config/cc-tools/config.json`（`$XDG_CONFIG_HOME` があればその下）：
+
+```json
+{
+  "acl_dir": "~/ac-library"
+}
+```
+
+これで `-I~/ac-library` が付き、`#include <atcoder/all>` がそのまま使えます。環境変数 `ACL_DIR` でも指定でき、そちらが優先です。
+
+### 環境変数
+
+| 変数 | 意味 |
+|---|---|
+| `CXXFLAGS` / `CFLAGS` | C++ / C のフラグに追加する（例：`CXXFLAGS='-O0 -DMY_DEBUG' cc-run`） |
+| `CXX` / `CC` | コンパイラを変える |
+| `ACL_DIR` | AtCoder Library の場所（設定ファイルより優先） |
+| `CC_PYPY=1` | Python を `pypy3` で実行する（`pypy3` が入っていれば。`0` や空なら無効） |
+
+---
+
+## 困ったとき
+
+| 症状 | 対処 |
+|---|---|
+| `port 10045 を開けません` | 別の `cc-listen` が動いていないか確認する。または `-p` で変え、Competitive Companion の設定「Custom ports」にも同じ番号を足す |
+| ボタンを押しても何も出ない | `cc-listen` が動いているか確認する |
+| `oj（online-judge-tools）が見つかりません` | `pipx install online-judge-tools` で入れる |
+| `main.* が複数あります` | `cc-run main.cpp` のようにファイルを指定する |
+| `test/*.in がありません` | `cc-listen` で取り直すか、`oj d URL` で取得する |
+| `atcoder/all: No such file` | 上の「AtCoder Library」の設定をする |
+| インタラクティブで TLE | 上の「flush について」を確認する |
+
+---
+
+## できないこと
+
+- 提出（ブラウザから手で行う）
+- C++ / C / Python 以外の言語（`bin/cc-run` の `build()` に実行方法を、`SOURCE_EXTS` に拡張子を足せば対応できる）
+- 部分点の判定（インタラクティブはジャッジの終了コードによる AC / WA のみ）
+
+## ライセンス
+
+[MIT](LICENSE)

@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Competitive Companion の受信サーバ。
+
+ブラウザの Competitive Companion が送ってくる問題データを受け取り、
+oj t がそのまま使える形 (<dir>/test/sample-N.in/.out) で保存する。
+AtCoder へは一切アクセスしない（ページを読むのはログイン済みのブラウザ）。
+
+保存先:
+  AtCoder   <root>/<contest>/<問題記号>/      例: abc300/a/
+  その他    <root>/<judge>/<問題名>/          例: Codeforces/GCastleDefense/
+各ディレクトリには test/ と problem.json（URL・制限時間など）を書く。
+
+使い方:
+  cc-listen                       # カレントディレクトリに保存、ポート 10045
+  cc-listen -r ~/atcoder -t ~/template.cpp
+  cc-listen -p 27121              # VS Code の CPH と同じポートを使う場合
+"""
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+# Competitive Companion が既定で送るポートのどれか。10045 は CP Editor 用で、
+# VS Code の CPH (27121) と同時に動かしても衝突しない。
+DEFAULT_PORT = 10045
+MAX_BODY = 20 * 1024 * 1024
+SAFE = re.compile(r"[^A-Za-z0-9_-]+")
+
+lock = threading.Lock()
+
+
+def slug(s: str, fallback: str) -> str:
+    s = SAFE.sub("-", s).strip("-")[:60]
+    return s or fallback
+
+
+def problem_dir(root: Path, data: dict) -> Path:
+    url = urlparse(str(data.get("url", "")))
+    parts = [p for p in url.path.split("/") if p]
+    if url.hostname and url.hostname.endswith("atcoder.jp") and len(parts) >= 4 \
+            and parts[0] == "contests" and parts[2] == "tasks":
+        contest, task = parts[1], parts[3]
+        letter = task.rsplit("_", 1)[-1] if "_" in task else task
+        rel = [slug(contest, "contest"), slug(letter.lower(), "task")]
+    else:
+        judge = str(data.get("group", "")).split(" - ")[0]
+        task = (data.get("languages") or {}).get("java", {}).get("taskClass") \
+            or str(data.get("name", ""))
+        rel = [slug(judge, "judge"), slug(task, "task")]
+    d = root.joinpath(*rel).resolve()
+    if root not in d.parents:  # 念のため root の外には書かない
+        raise ValueError(f"unsafe path: {d}")
+    return d
+
+
+def save(root: Path, data: dict, template: Path | None) -> str:
+    d = problem_dir(root, data)
+    test = d / "test"
+    test.mkdir(parents=True, exist_ok=True)
+    for old in test.glob("sample-*"):  # 自分で足したケースは残す
+        old.unlink()
+    tests = data.get("tests") or []
+    for i, t in enumerate(tests, 1):
+        (test / f"sample-{i}.in").write_text(str(t.get("input", "")))
+        (test / f"sample-{i}.out").write_text(str(t.get("output", "")))
+    meta = {k: data.get(k) for k in
+            ("name", "group", "url", "timeLimit", "memoryLimit", "interactive")}
+    (d / "problem.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+    note = ""
+    if template:
+        dst = d / f"main{template.suffix}"
+        if not dst.exists():
+            shutil.copyfile(template, dst)
+            note = f"  +{dst.name}"
+    rel = d.relative_to(root)
+    tl = data.get("timeLimit") or "?"
+    flags = "  [interactive]" if data.get("interactive") else ""
+    return (f"{rel}/  {data.get('name', '?')}  TL {tl}ms  "
+            f"samples {len(tests)}{flags}{note}")
+
+
+def make_handler(root: Path, template: Path | None):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if self.path != "/" or not 0 < n <= MAX_BODY:
+                    raise ValueError("bad request")
+                data = json.loads(self.rfile.read(n))
+                if not isinstance(data, dict):
+                    raise ValueError("not a JSON object")
+                with lock:
+                    line = save(root, data, template)
+                batch = data.get("batch") or {}
+                size = batch.get("size", 1)
+                print(f"✔ {line}" + (f"  (batch of {size})" if size > 1 else ""),
+                      flush=True)
+                self.send_response(200)
+            except Exception as e:  # noqa: BLE001
+                print(f"✘ {e}", file=sys.stderr, flush=True)
+                self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("-r", "--root", type=Path, default=Path.cwd(),
+                    help="保存先のルート (既定: カレントディレクトリ)")
+    ap.add_argument("-t", "--template", type=Path,
+                    help="新しい問題ディレクトリに main.<拡張子> としてコピーする雛形")
+    a = ap.parse_args()
+    root = a.root.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    template = a.template.expanduser().resolve() if a.template else None
+    if template and not template.is_file():
+        sys.exit(f"template not found: {template}")
+
+    HTTPServer.request_queue_size = 64  # コンテスト一括取得で同時に届くため
+    try:
+        srv = HTTPServer(("127.0.0.1", a.port), make_handler(root, template))
+    except OSError as e:
+        sys.exit(f"port {a.port} を開けません ({e.strerror})。"
+                 "VS Code の拡張などが使っていないか確認するか、-p で変えてください。")
+    print(f"listening on localhost:{a.port} → {root}  (Ctrl-C で終了)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()
