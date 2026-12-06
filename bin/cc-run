@@ -15,11 +15,14 @@ cc-run [FILE] [-d] [-j JUDGE] [-- oj t に渡す引数...]
     時間切れ = TLE。失敗したケースはやり取りの最後を表示する（> 解答→ジャッジ、< ジャッジ→解答）。
 
 cc-stress [FILE] [-n NAIVE] [-g GEN] [-c COUNT] [--seed S] [-t TL] [-e EPS] [-d] [-j JUDGE] [--init]
+          [--print SEED]
     GEN で入力を作り、NAIVE（愚直解）と FILE の出力を比べる。食い違い・RE・TLE が
     見つかったら止まり、そのケースを test/stress-<seed>.in/.out に保存する
     （以後の cc-run でも回る）。GEN は第1引数にシード（整数）を受け取って入力を出力する。
     NAIVE と GEN を省くと naive.* / gen.* を使う。
     --init   gen.py の雛形と、naive.<拡張子>（FILE のコピー）を作る（既にあれば作らない）
+    --print SEED  GEN がそのシードで作る入力を表示するだけ
+    Python の GEN からは ccgen（lib/ccgen.py。境界の値などを混ぜる乱数ヘルパー）を import できる。
     ヒント: NAIVE に FILE 自身を渡すと、出力は比べずに RE・TLE だけを探す。
 
   インタラクティブ問題（problem.json が interactive か -j JUDGE を指定）:
@@ -367,26 +370,21 @@ def run_interactive(sol: list[str], judge: list[str], tl: float) -> int:
 
 # ---------------------------------------------------------------- cc-stress
 
-GEN_TEMPLATE = '''import random
-import sys
+GEN_TEMPLATE = '''from ccgen import *  # cc-stress が渡すシードで乱数が初期化される
 
-random.seed(int(sys.argv[1]))  # cc-stress がシードを渡す。同じシードなら同じ入力になる
-
-# 小さい値で作ると、見つかった反例を手で追いやすい
-n = random.randint(1, 8)
-a = [random.randint(1, 10) for _ in range(n)]
+# n は小さく（反例を手で追いやすい）、値の範囲は問題の制約どおりに。
+# ccgen は境界の値（1, 10**9 ちょうどなど）や「全部同じ」「ソート済み」も混ぜて出す。
+n = size(1, 8)
+a = arr(n, 1, 10**9)
 print(n)
 print(*a)
 '''
 
-GEN_SECRET_TEMPLATE = '''import random
-import sys
-
-random.seed(int(sys.argv[1]))  # cc-stress がシードを渡す
+GEN_SECRET_TEMPLATE = '''from ccgen import *  # cc-stress が渡すシードで乱数が初期化される
 
 # ジャッジに渡す秘密データ（ここでは数当ての N と答え X）
-n = random.choice([1, 2, 10, 10**6])
-print(n, random.randint(1, n))
+n = pick(1, 2, 10, 10**6)
+print(n, ri(1, n))
 '''
 
 JUDGE_TEMPLATE = '''import sys
@@ -527,8 +525,17 @@ def cmd_stress(argv: list[str]):
     ap.add_argument("-d", "--debug", action="store_true", help="FILE を sanitizer 付きでビルド")
     ap.add_argument("-j", "--judge", help="インタラクティブ問題のジャッジ（既定: judge.*）")
     ap.add_argument("--init", action="store_true", help="gen.py と naive.*（または judge.py）の雛形を作る")
+    ap.add_argument("--print", type=int, metavar="SEED", dest="print_seed",
+                    help="GEN がそのシードで作る入力を表示するだけ（比較はしない）")
     a = ap.parse_args(argv)
     naive_arg, gen_arg, judge_arg = arg_path(a.naive), arg_path(a.gen), arg_path(a.judge)
+
+    if a.print_seed is not None:
+        # 入力を見るだけなので main.* は要らない。FILE を指定したときだけそのディレクトリで gen.* を探す
+        if a.file:
+            os.chdir(find_source(arg_path(a.file), "main").parent)
+        sys.stdout.write(run_gen(build(find_source(gen_arg, "gen")), a.print_seed))
+        return
 
     src = find_source(arg_path(a.file), "main")
     os.chdir(src.parent)
@@ -598,7 +605,18 @@ def cmd_stress(argv: list[str]):
           f"  ({time.monotonic() - t0:.1f}s)")
 
 
+def add_lib_to_pythonpath() -> None:
+    """生成器などの Python から ccgen を import できるように、このリポジトリの lib/ を足す。"""
+    lib = Path(__file__).resolve().parent.parent / "lib"
+    if not (lib / "ccgen.py").is_file():
+        return
+    parts = [x for x in os.environ.get("PYTHONPATH", "").split(os.pathsep) if x]
+    if str(lib) not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(lib), *parts])
+
+
 if __name__ == "__main__":
+    add_lib_to_pythonpath()
     name = Path(sys.argv[0]).name
     try:
         (cmd_stress if "stress" in name else cmd_run)(sys.argv[1:])
